@@ -1,6 +1,6 @@
 """The Composer flow: uploads the DAGs of an Asah version to the Composer
-environments of the chosen release environments, one gcloud configuration
-at a time. It is separate from releases and only runs when started.
+environments of the chosen release environments, every gcloud configuration
+at the same time. It is separate from releases and only runs when started.
 """
 
 import os
@@ -134,19 +134,23 @@ def execute(run):
                 lambda: release.update_run(
                     run, commit=checkout(run, "checkout", run["ref"], worktree)))
 
-        for name in run["configurations"]:
-            stage_name = f"dags-{name}"
+        if result == "SUCCESS":
+            pending = [
+                name for name in run["configurations"]
+                if not release.stage_done(run, f"dags-{name}")
+            ]
 
-            if result != "SUCCESS":
-                break
+            if pending:
+                activate_configuration(run, f"dags-{pending[0]}", pending[0])
 
-            if release.stage_done(run, stage_name):
-                continue
+            # One stage per configuration, all at once.
 
-            activate_configuration(run, stage_name, name)
+            results = in_parallel(
+                pending,
+                lambda name: release.run_local_stage(
+                    run, f"dags-{name}", lambda: upload(run, f"dags-{name}", name, worktree)))
 
-            result = release.run_local_stage(
-                run, stage_name, lambda: upload(run, stage_name, name, worktree))
+            result = next((each for each in ("ABORTED", "FAILED") if each in results), "SUCCESS")
 
         if result == "SUCCESS":
             release.update_run(run, status="success")
@@ -159,6 +163,39 @@ def execute(run):
     finally:
         remove_worktree(run, worktree)
         release.finish(run)
+
+
+def in_parallel(names, function):
+
+    # Runs function(name) for every name in its own thread and returns the
+    # results in order; a failure becomes "FAILED" for that name, and the
+    # first one is raised once every thread has finished.
+
+    results = [None] * len(names)
+    errors = []
+
+    def work(index, name):
+        try:
+            results[index] = function(name)
+        except Exception as exception:
+            results[index] = "FAILED"
+            errors.append(exception)
+
+    threads = [
+        threading.Thread(daemon=True, target=work, args=(index, name))
+        for index, name in enumerate(names)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    if errors and "ABORTED" not in results:
+        raise errors[0]
+
+    return results
 
 
 def matching_remote(clone, repository):
@@ -199,18 +236,27 @@ def release_step(run, stage_name="composer", environments=None):
 
         release.update_run(run, composerCommit=commit)
 
-        for name in configurations_for(environments):
-            if name in run["composerDone"]:
-                continue
+        pending = [name for name in configurations_for(environments) if name not in run["composerDone"]]
 
-            release.append_log(run, stage_name, f"== {name}\n")
+        if pending:
+            activate_configuration(run, stage_name, pending[0])
 
-            activate_configuration(run, stage_name, name)
+        # All of the environment's configurations at once, in one stage, so
+        # each log line says which configuration it comes from.
 
-            if upload(run, stage_name, name, worktree) == "ABORTED":
-                return "ABORTED"
+        done_lock = threading.Lock()
 
-            release.update_run(run, composerDone=[*run["composerDone"], name])
+        def upload_one(name):
+            result = upload(run, stage_name, name, worktree, prefix=f"[{name}] ")
+
+            if result != "ABORTED":
+                with done_lock:
+                    release.update_run(run, composerDone=[*run["composerDone"], name])
+
+            return result
+
+        if "ABORTED" in in_parallel(pending, upload_one):
+            return "ABORTED"
     finally:
         remove_worktree(run, worktree)
 
@@ -246,7 +292,7 @@ def remove_worktree(run, worktree):
     shutil.rmtree(worktree.parent, ignore_errors=True)
 
 
-def stream(run, stage_name, command, cwd, environment):
+def stream(run, stage_name, command, cwd, environment, prefix=""):
 
     # Runs the upload script, showing its output live; Cancel stops it.
 
@@ -266,12 +312,12 @@ def stream(run, stage_name, command, cwd, environment):
     threading.Thread(daemon=True, target=stop_on_cancel).start()
 
     for line in process.stdout:
-        release.append_log(run, stage_name, line)
+        release.append_log(run, stage_name, prefix + line)
 
     return process.wait()
 
 
-def upload(run, stage_name, name, worktree):
+def upload(run, stage_name, name, worktree, prefix=""):
     settings = release.settings
     configuration = settings["gcloud.configurations"][name]
 
@@ -285,6 +331,11 @@ def upload(run, stage_name, name, worktree):
 
     environment = {
         **os.environ,
+
+        # This upload's own configuration, so uploads running at the same
+        # time never depend on the machine's active one.
+
+        "CLOUDSDK_ACTIVE_CONFIG_NAME": name,
         "CLOUDSDK_CORE_DISABLE_PROMPTS": "1",
         "LCP_PROJECT_ID": configuration.get("lcp_project_id", name),
         "PROJECT_ID": configuration["project"],
@@ -297,11 +348,11 @@ def upload(run, stage_name, name, worktree):
 
         release.append_log(
             run, stage_name,
-            f"$ LCP_PROJECT_ID={environment['LCP_PROJECT_ID']} "
+            f"{prefix}$ LCP_PROJECT_ID={environment['LCP_PROJECT_ID']} "
             f"PROJECT_ID={environment['PROJECT_ID']} REGION={environment['REGION']} "
             f"{settings['asah.composer_script']}\n")
 
-        code = stream(run, stage_name, ["bash", str(script)], directory, environment)
+        code = stream(run, stage_name, ["bash", str(script)], directory, environment, prefix)
 
         if code == 0:
             return None
@@ -315,7 +366,7 @@ def upload(run, stage_name, name, worktree):
         if attempt == 1 and gcloud.login_problem():
             release.append_log(
                 run, stage_name,
-                "[LDP Releaser] The gcloud login expired during the upload; it "
+                f"{prefix}[LDP Releaser] The gcloud login expired during the upload; it "
                 "starts again once you log in\n")
 
             continue

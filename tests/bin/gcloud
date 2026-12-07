@@ -2,9 +2,12 @@
 """Fake gcloud for the tests: keeps configurations in FAKE_GCLOUD_STATE and
 reports FAKE_GCLOUD_ACCOUNT as the active login."""
 
+import contextlib
+import fcntl
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 STATE = Path(os.environ["FAKE_GCLOUD_STATE"])
@@ -138,23 +141,6 @@ def main():
             print("ERROR: invalid verification code", file=sys.stderr)
 
             code = 1
-    elif arguments[:4] == ["composer", "environments", "storage", "dags"]:
-        def option(name):
-            return arguments[arguments.index(name) + 1]
-
-        if expired():
-            print("ERROR: Reauthentication failed.", file=sys.stderr)
-
-            code = 1
-        else:
-            state.setdefault("imports", []).append({
-                "environment": option("--environment"),
-                "location": option("--location"),
-                "project": option("--project"),
-                "source": option("--source"),
-            })
-
-            print(f"Imported {option('--source')}")
     elif arguments[:1] == ["dataflow"]:
         if expired():
             print("ERROR: Reauthentication failed.", file=sys.stderr)
@@ -222,5 +208,63 @@ def main():
     sys.exit(code)
 
 
+@contextlib.contextmanager
+def locked():
+
+    # Uploads run at the same time, and each command rewrites the state.
+
+    with open(STATE.with_name("gcloud.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+        yield
+
+
+def load():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+
+    return {"active": "default", "configurations": {}}
+
+
+def dags_import(arguments):
+
+    # Takes a moment, outside the lock, and records how many imports were
+    # running at once.
+
+    def option(name):
+        return arguments[arguments.index(name) + 1]
+
+    if expired():
+        sys.exit("ERROR: Reauthentication failed.")
+
+    with locked():
+        state = load()
+        state["importsRunning"] = state.get("importsRunning", 0) + 1
+        state["mostImportsAtOnce"] = max(state.get("mostImportsAtOnce", 0), state["importsRunning"])
+        STATE.write_text(json.dumps(state))
+
+    time.sleep(0.2)
+
+    with locked():
+        state = load()
+        state["importsRunning"] -= 1
+        state.setdefault("imports", []).append({
+            "configuration": os.environ.get("CLOUDSDK_ACTIVE_CONFIG_NAME"),
+            "environment": option("--environment"),
+            "location": option("--location"),
+            "project": option("--project"),
+            "source": option("--source"),
+        })
+        STATE.write_text(json.dumps(state))
+
+    print(f"Imported {option('--source')}")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:5] == ["composer", "environments", "storage", "dags"]:
+        dags_import(sys.argv[1:])
+    elif sys.argv[1:3] == ["auth", "login"]:
+        main()
+    else:
+        with locked():
+            main()

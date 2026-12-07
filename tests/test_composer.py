@@ -1,5 +1,6 @@
 """The Composer flow: DAG uploads with a gcloud login check first."""
 
+import json
 import subprocess
 import time
 import unittest
@@ -55,19 +56,22 @@ class ComposerTest(AppTestCase):
             run["stageOrder"])
         self.assertEqual(self.git_output("rev-parse", "upstream/main"), run["commit"])
 
-        expected = []
+        # Every configuration at once, each with its own gcloud
+        # configuration; within one, the files in the script's order.
 
-        for environment, location, project in (
-                ("ac-team-stg", "us-west1", "example-staging"),
-                ("ac-team-prd-1", "europe-west1", "example-prd-1"),
-                ("ac-second", "us-east1", "example-prd-2")):
+        for configuration, environment, location, project in (
+                ("team-stg", "ac-team-stg", "us-west1", "example-staging"),
+                ("team-prd-1", "ac-team-prd-1", "europe-west1", "example-prd-1"),
+                ("team-prd-2", "ac-second", "us-east1", "example-prd-2")):
 
-            for source in ("a_dag.py", "b_dag.py", "src/main/resources/"):
-                expected.append(
-                    {"environment": environment, "location": location,
-                     "project": project, "source": source})
+            self.assertEqual(
+                [{"configuration": configuration, "environment": environment,
+                  "location": location, "project": project, "source": source}
+                 for source in ("a_dag.py", "b_dag.py", "src/main/resources/")],
+                [entry for entry in self.imports() if entry["environment"] == environment])
 
-        self.assertEqual(expected, self.imports())
+        self.assertEqual(9, len(self.imports()))
+        self.assertGreater(self.gcloud_state_data()["mostImportsAtOnce"], 1)
 
         # The personal clone keeps its branch, its uncommitted work and has
         # no leftover worktree.
@@ -214,6 +218,30 @@ class ReleaseWithComposerTest(AppTestCase):
             ["a_dag.py", "b_dag.py", "src/main/resources/"],
             [entry["source"] for entry in self.imports()])
         self.assertEqual({"ac-team-stg"}, {entry["environment"] for entry in self.imports()})
+
+    def test_dags_go_to_every_configuration_of_an_environment_at_once(self):
+        self.fakes.revisions["build-asah"] = self.asah_commit()
+
+        run = self.run_release(
+            {"asahBranch": "main", "composer": True, "mode": "asah",
+             "releaseEnvironments": ["prd"]},
+            self.keep_tickets)
+
+        self.assertEqual("success", run["status"], run["error"])
+        self.assertEqual(["team-prd-1", "team-prd-2"], sorted(run["composerDone"]))
+        self.assertEqual(
+            {("team-prd-1", "ac-team-prd-1"), ("team-prd-2", "ac-second")},
+            {(entry["configuration"], entry["environment"]) for entry in self.imports()})
+        self.assertEqual(6, len(self.imports()))
+        self.assertGreater(
+            json.loads((self.temp / "gcloud.json").read_text())["mostImportsAtOnce"], 1)
+
+        # One stage for both: each line says which configuration it is from.
+
+        log = run["stages"]["composer-prd"]["log"]
+
+        self.assertIn("[team-prd-1] Imported a_dag.py", log)
+        self.assertIn("[team-prd-2] Imported a_dag.py", log)
 
     def test_dags_of_a_typed_tag_suffix(self):
         commit = self.asah_commit()

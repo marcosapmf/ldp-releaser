@@ -184,8 +184,9 @@ The numbered steps below describe what each step does.
    override.
 6. **Composer DAGs** (optional, when the team file has the Composer setup):
    uploads the DAGs of the released Asah commit to the gcloud configurations
-   of the released environments, checking the gcloud login first (see
-   below).
+   of the released environments, all of an environment's configurations at
+   once and each log line marked with its configuration, checking the gcloud
+   login first (see below).
 7. **Dataflow templates** (optional, when the team file has the Dataflow
    setup): builds the released Asah commit and deploys the ticked templates
    to the same configurations, with the release's tag suffix as the
@@ -243,10 +244,12 @@ releases and only runs when you start it.
    the verification code), and the upload continues once you are signed in.
 2. It fetches that version from the team's Asah repository into a temporary
    worktree of your Asah clone, so your own branch and changes are untouched.
-3. For each gcloud configuration of the chosen environments, it runs the
-   upload script with `LCP_PROJECT_ID`, `PROJECT_ID` and `REGION` taken from
-   the team file, never from your active gcloud configuration. If the login
-   expires during an upload, it waits for a new login and uploads again.
+3. For every gcloud configuration of the chosen environments at the same
+   time (PRD's ac1 to ac5 upload together), it runs the upload script with
+   `LCP_PROJECT_ID`, `PROJECT_ID` and `REGION` taken from the team file, and
+   that configuration as `CLOUDSDK_ACTIVE_CONFIG_NAME`, never from your
+   active gcloud configuration. If the login expires during an upload, it
+   waits for a new login and uploads again.
 
 ## Dataflow
 
